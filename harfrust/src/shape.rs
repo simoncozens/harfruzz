@@ -25,6 +25,9 @@ pub fn shape(
     if buffer.is_empty() {
         return Ok(());
     }
+    // Per-glyph deltas need a row per item for each axis of the font, as
+    // `hb_shape_full` sets them up.
+    buffer.set_variation_deltas_num_coords(font.variation_axis_count());
     if let Some(plan) = options.plan {
         return shape_with_plan(plan, font, buffer, &options);
     }

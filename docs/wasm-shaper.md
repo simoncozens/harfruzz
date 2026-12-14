@@ -103,7 +103,8 @@ and imports the standard HarfBuzz host functions from the `env` module:
 - common: `script_get_horizontal_direction`
 - buffer: `buffer_copy_contents`, `buffer_set_contents`,
   `buffer_contents_realloc`, `buffer_contents_free`, `buffer_get_direction`,
-  `buffer_get_script`, `buffer_reverse`, `buffer_reverse_clusters`
+  `buffer_get_script`, `buffer_reverse`, `buffer_reverse_clusters`,
+  `buffer_set_glyph_variation_delta`
 - face: `face_create`, `face_copy_table`, `face_get_upem`, `face_destroy`
 - font: `font_create`, `font_destroy`, `font_get_face`, `font_get_scale`,
   `font_get_glyph`, `font_get_glyph_h_advance`, `font_get_glyph_v_advance`,

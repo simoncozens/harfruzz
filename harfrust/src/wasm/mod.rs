@@ -607,6 +607,7 @@ const KNOWN_IMPORTS: &[KnownImport] = &[
     ("env", "buffer_get_script"),
     ("env", "buffer_reverse"),
     ("env", "buffer_reverse_clusters"),
+    ("env", "buffer_set_glyph_variation_delta"),
     ("env", "face_create"),
     ("env", "face_copy_table"),
     ("env", "face_get_upem"),
@@ -657,6 +658,11 @@ fn define_links(linker: &mut Linker<Host>, module: &Module) -> Result<(), wasmi:
         "env",
         "buffer_reverse_clusters",
         api_buffer_reverse_clusters,
+    )?;
+    linker.func_wrap(
+        "env",
+        "buffer_set_glyph_variation_delta",
+        api_buffer_set_glyph_variation_delta,
     )?;
     linker.func_wrap("env", "face_create", api_face_create)?;
     linker.func_wrap("env", "face_copy_table", api_face_copy_table)?;
@@ -1245,6 +1251,29 @@ fn api_buffer_reverse_clusters(mut caller: Caller<'_, Host>, buffer_token: i32) 
     }
     if let Some(buffer) = caller.data_mut().buffer.as_mut() {
         buffer.reverse_clusters();
+    }
+}
+
+fn api_buffer_set_glyph_variation_delta(
+    mut caller: Caller<'_, Host>,
+    buffer_token: i32,
+    glyph_index: i32,
+    axis_index: i32,
+    delta: i32,
+) {
+    if buffer_token as u32 != BUFFER_TOKEN {
+        return;
+    }
+    let (Ok(glyph_index), Ok(axis_index)) =
+        (usize::try_from(glyph_index), usize::try_from(axis_index))
+    else {
+        return;
+    };
+    if !charge(&mut caller, 1) {
+        return;
+    }
+    if let Some(buffer) = caller.data_mut().buffer.as_mut() {
+        buffer.set_glyph_variation_delta(glyph_index, axis_index, delta);
     }
 }
 

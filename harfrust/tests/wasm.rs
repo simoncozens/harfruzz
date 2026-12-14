@@ -1299,3 +1299,29 @@ fn wasm_shaper_keeps_a_font_it_made_from_the_root_face() {
     assert!(first > 0, "the module had no font to ask");
     assert_eq!(first, second);
 }
+
+/// Sets one per-glyph variation delta, and one on a glyph the buffer does
+/// not have.
+const VARIATION_DELTA_GUEST: &str = r#"
+(module
+  (import "env" "buffer_set_glyph_variation_delta"
+    (func $delta (param i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (func (export "shape") (param $plan i32) (param $font i32) (param $buf i32)
+                              (param $features i32) (param $count i32) (result i32)
+    (call $delta (local.get $buf) (i32.const 0) (i32.const 0) (i32.const 1234))
+    (call $delta (local.get $buf) (i32.const 7) (i32.const 0) (i32.const 5))
+    (i32.const 1)))
+"#;
+
+#[test]
+fn wasm_shaper_sets_glyph_variation_deltas() {
+    const VARIABLE: &[u8] = include_bytes!("../benches/fonts/SourceSerifVariable-Roman.ttf");
+    let wasm = wat::parse_str(VARIATION_DELTA_GUEST).unwrap();
+    let data = add_table(VARIABLE, *b"Wasm", &wasm);
+    let buffer = shape_text(data, "ab", &[]);
+    // The host takes the axis count from the font's `fvar` table.
+    assert_eq!(buffer.variation_deltas_num_coords(), 1);
+    assert_eq!(buffer.glyph_variation_delta(0, 0), 1234);
+    assert_eq!(buffer.glyph_variation_delta(1, 0), 0);
+}

@@ -541,6 +541,13 @@ pub struct Buffer {
     pub(crate) info: Vec<GlyphInfo>,
     pub(crate) pos: Vec<GlyphPosition>,
 
+    /// Number of axes in the per-glyph variation deltas, or zero when the
+    /// buffer has none.
+    pub(crate) num_coords_deltas: usize,
+    /// One row of `num_coords_deltas` deltas per item, laid out as
+    /// `deltas[glyph_idx * num_coords_deltas + axis]`.
+    pub(crate) coords_deltas: Vec<i32>,
+
     // Text before / after the main buffer contents.
     // Always in Unicode, and ordered outward.
     // Index 0 is for "pre-context", 1 for "post-context".
@@ -592,6 +599,8 @@ impl Buffer {
             out_len: 0,
             info: Vec::new(),
             pos: Vec::new(),
+            num_coords_deltas: 0,
+            coords_deltas: Vec::new(),
             have_separate_output: false,
             allocated_var_bits: 0,
             serial: 0,
@@ -622,6 +631,9 @@ impl Buffer {
         self.idx = 0;
         self.info.clear();
         self.pos.clear();
+        // The deltas are content, so the items go; the axis count stays, as
+        // `hb_buffer_clear_contents` leaves it.
+        self.coords_deltas.fill(0);
         self.len = 0;
         self.out_len = 0;
         self.have_separate_output = false;
@@ -653,11 +665,110 @@ impl Buffer {
     /// with the flags and cluster level.
     pub fn reset(&mut self) {
         self.clear();
+        self.num_coords_deltas = 0;
+        self.coords_deltas = Vec::new();
         self.flags = BufferFlags::empty();
         self.cluster_level = HB_BUFFER_CLUSTER_LEVEL_DEFAULT;
         self.invisible = None;
         self.not_found = None;
         self.not_found_variation_selector = None;
+    }
+
+    /// Sets the number of variation axes for the buffer's per-glyph deltas.
+    ///
+    /// Each item then carries one delta per axis, which
+    /// [`set_glyph_variation_delta`](Self::set_glyph_variation_delta) writes.
+    /// Shaping sets the count from the font's `fvar` axes. Passing zero
+    /// discards the deltas. The count survives [`clear`](Self::clear), which
+    /// zeroes the deltas, but not [`reset`](Self::reset).
+    ///
+    /// Returns `false` if the buffer could not make room for the deltas.
+    pub fn set_variation_deltas_num_coords(&mut self, num_coords: usize) -> bool {
+        if self.num_coords_deltas == num_coords {
+            return true;
+        }
+        if num_coords == 0 {
+            self.num_coords_deltas = 0;
+            self.coords_deltas = Vec::new();
+            return true;
+        }
+        // The deltas have a row for each item of storage, so that a later
+        // `ensure` can grow both arrays together.
+        if !self.ensure(self.len.max(1)) {
+            return false;
+        }
+        let Some(len) = self.info.len().checked_mul(num_coords) else {
+            self.successful = false;
+            return false;
+        };
+        let old_stride = self.num_coords_deltas;
+        let mut deltas = alloc::vec![0i32; len];
+        if old_stride != 0 {
+            let columns = old_stride.min(num_coords);
+            for (old, new) in self
+                .coords_deltas
+                .chunks_exact(old_stride)
+                .zip(deltas.chunks_exact_mut(num_coords))
+            {
+                new[..columns].copy_from_slice(&old[..columns]);
+            }
+        }
+        self.coords_deltas = deltas;
+        self.num_coords_deltas = num_coords;
+        true
+    }
+
+    /// Returns the number of variation axes for the buffer's per-glyph
+    /// deltas, or zero if it has none.
+    #[inline]
+    pub fn variation_deltas_num_coords(&self) -> usize {
+        self.num_coords_deltas
+    }
+
+    /// Returns the normalized variation delta for one glyph and one axis.
+    ///
+    /// The value is zero when the glyph or axis has no delta, including when
+    /// the buffer has no deltas or `glyph_index` is not an item of it.
+    pub fn glyph_variation_delta(&self, glyph_index: usize, axis_index: usize) -> i32 {
+        self.delta_row(glyph_index)
+            .and_then(|row| row.get(axis_index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Sets the normalized variation delta for one glyph and one axis.
+    ///
+    /// The delta is added to the font's coordinate for the axis when this
+    /// glyph is rendered, in the 2.14 fixed-point form that normalized
+    /// coordinates use. `glyph_index` must be an item of the buffer and
+    /// `axis_index` must be one of the axes set by
+    /// [`set_variation_deltas_num_coords`](Self::set_variation_deltas_num_coords);
+    /// otherwise the call does nothing.
+    pub fn set_glyph_variation_delta(&mut self, glyph_index: usize, axis_index: usize, delta: i32) {
+        let stride = self.num_coords_deltas;
+        if stride == 0 || glyph_index >= self.len || axis_index >= stride {
+            return;
+        }
+        let Some(index) = glyph_index
+            .checked_mul(stride)
+            .and_then(|start| start.checked_add(axis_index))
+        else {
+            return;
+        };
+        if let Some(slot) = self.coords_deltas.get_mut(index) {
+            *slot = delta;
+        }
+    }
+
+    /// The delta row for one item of the buffer, if it has one.
+    #[inline]
+    fn delta_row(&self, glyph_index: usize) -> Option<&[i32]> {
+        let stride = self.num_coords_deltas;
+        if stride == 0 || glyph_index >= self.len {
+            return None;
+        }
+        let start = glyph_index.checked_mul(stride)?;
+        self.coords_deltas.get(start..start.checked_add(stride)?)
     }
 
     /// Returns the type of content currently held by the buffer, or `None`
@@ -718,6 +829,7 @@ impl Buffer {
                     positions.fill(GlyphPosition::default());
                 }
             }
+            self.clear_new_deltas(self.len, len);
         }
         self.len = len;
         true
@@ -755,7 +867,7 @@ impl Buffer {
             cluster,
             ..GlyphInfo::default()
         };
-        self.clear_new_positions(self.len, self.len + 1);
+        self.clear_new_items(self.len, self.len + 1);
         self.len += 1;
     }
 
@@ -780,7 +892,7 @@ impl Buffer {
             };
             self.len += 1;
         }
-        self.clear_new_positions(start, self.len);
+        self.clear_new_items(start, self.len);
     }
 
     /// Appends Latin-1 bytes with clusters numbered from the given byte offset.
@@ -821,7 +933,7 @@ impl Buffer {
             self.len += 1;
             cluster = cluster.wrapping_add(ch.len_utf16() as u32);
         }
-        self.clear_new_positions(start, self.len);
+        self.clear_new_items(start, self.len);
     }
 
     /// Appends codepoints with cluster values starting at zero.
@@ -848,7 +960,7 @@ impl Buffer {
                 ..GlyphInfo::default()
             };
         }
-        self.clear_new_positions(start, end);
+        self.clear_new_items(start, end);
         self.len = end;
     }
 
@@ -862,22 +974,42 @@ impl Buffer {
             return false;
         };
         slots.copy_from_slice(infos);
-        self.clear_new_positions(self.len, self.len + len);
+        self.clear_new_items(self.len, self.len + len);
         self.len += len;
         true
     }
 
-    /// Zeroes the positions of the items `start..end` that are being appended.
+    /// Zeroes the positions and deltas of the items `start..end` that are
+    /// being appended.
     ///
     /// A buffer that has positions has one for every item, and the vector
     /// holds what earlier contents left past `len`, including the glyph infos
     /// that `sync` parks there. `set_length` does the same for what it adds.
     #[inline]
-    fn clear_new_positions(&mut self, start: usize, end: usize) {
+    fn clear_new_items(&mut self, start: usize, end: usize) {
         if self.have_positions {
             if let Some(positions) = self.pos.get_mut(start..end) {
                 positions.fill(GlyphPosition::default());
             }
+        }
+        self.clear_new_deltas(start, end);
+    }
+
+    /// Zeroes the delta rows of the items `start..end`.
+    #[inline]
+    fn clear_new_deltas(&mut self, start: usize, end: usize) {
+        let stride = self.num_coords_deltas;
+        if stride == 0 {
+            return;
+        }
+        let Some(start) = start.checked_mul(stride) else {
+            return;
+        };
+        let Some(end) = end.checked_mul(stride) else {
+            return;
+        };
+        if let Some(rows) = self.coords_deltas.get_mut(start..end) {
+            rows.fill(0);
         }
     }
 
@@ -1223,6 +1355,29 @@ impl Buffer {
                 positions.reverse();
             }
         }
+        self.reverse_deltas(start, end);
+    }
+
+    /// Reverses the delta rows of the items between `start` and `end`.
+    fn reverse_deltas(&mut self, start: usize, end: usize) {
+        let stride = self.num_coords_deltas;
+        if stride == 0 {
+            return;
+        }
+        let (Some(start), Some(end)) = (start.checked_mul(stride), end.checked_mul(stride)) else {
+            return;
+        };
+        let Some(rows) = self.coords_deltas.get_mut(start..end) else {
+            return;
+        };
+        // Reversing the rows as one slice and then each row in place is the
+        // same as reversing the order of the rows.
+        rows.reverse();
+        if stride > 1 {
+            for row in rows.chunks_exact_mut(stride) {
+                row.reverse();
+            }
+        }
     }
 
     /// Reverses the buffer contents, keeping the items within each cluster in
@@ -1410,6 +1565,7 @@ impl Buffer {
                 window.copy_within(offset.., 0);
             }
         }
+        self.try_copy_deltas(src, dst, count)?;
         Some(())
     }
 
@@ -1452,6 +1608,25 @@ impl Buffer {
                 window.copy_within(..count, offset);
             }
         }
+        self.try_copy_deltas(src, dst, count)?;
+        Some(())
+    }
+
+    /// Block-copies `coords_deltas[src..src + count]` rows to `dst`, with
+    /// memmove semantics for the overlap the shared-array case can have.
+    #[inline]
+    fn try_copy_deltas(&mut self, src: usize, dst: usize, count: usize) -> Option<()> {
+        let stride = self.num_coords_deltas;
+        if stride == 0 || count == 0 {
+            return Some(());
+        }
+        let start = src.checked_mul(stride)?;
+        let end = start.checked_add(count.checked_mul(stride)?)?;
+        let dest = dst.checked_mul(stride)?;
+        let dest_end = dest.checked_add(end.checked_sub(start)?)?;
+        self.coords_deltas.get(start..end)?;
+        self.coords_deltas.get(dest..dest_end)?;
+        self.coords_deltas.copy_within(start..end, dest);
         Some(())
     }
 
@@ -2399,8 +2574,27 @@ impl Buffer {
             return false;
         }
 
+        let deltas_len = if self.num_coords_deltas == 0 {
+            0
+        } else {
+            let Some(len) = size.checked_mul(self.num_coords_deltas) else {
+                self.successful = false;
+                return false;
+            };
+            // A vector cannot hold more than `isize::MAX` bytes.
+            if len > isize::MAX as usize / size_of::<i32>() {
+                self.successful = false;
+                return false;
+            }
+            len
+        };
+
         self.info.resize(size, GlyphInfo::default());
         self.pos.resize(size, GlyphPosition::default());
+        if self.num_coords_deltas != 0 {
+            // Appending zeroes the rows of the items being added.
+            self.coords_deltas.resize(deltas_len, 0);
+        }
         true
     }
 
@@ -2455,6 +2649,14 @@ impl Buffer {
             gap.fill(GlyphInfo::default());
         }
 
+        if self
+            .try_copy_deltas(self.idx, self.idx + count, moved)
+            .is_none()
+        {
+            self.index_failed();
+            return false;
+        }
+
         self.len += count;
         self.idx += count;
 
@@ -2491,6 +2693,16 @@ impl Buffer {
             self.merge_clusters(j, i + 1);
             if let Some(moved) = self.info.get_mut(j..=i) {
                 moved.rotate_right(1);
+            }
+            let stride = self.num_coords_deltas;
+            if stride != 0 {
+                let (Some(from), Some(to)) = (j.checked_mul(stride), (i + 1).checked_mul(stride))
+                else {
+                    continue;
+                };
+                if let Some(rows) = self.coords_deltas.get_mut(from..to) {
+                    rows.rotate_right(stride);
+                }
             }
         }
     }
@@ -2767,6 +2979,18 @@ impl Buffer {
             if flags.contains(SerializeFlags::GLYPH_FLAGS) {
                 if info.mask & GlyphFlags::DEFINED_BITS != 0 {
                     write!(&mut s, "#{:X}", info.mask & GlyphFlags::DEFINED_BITS)?;
+                }
+            }
+
+            if let Some(deltas) = self.delta_row(index) {
+                if deltas.iter().any(|&delta| delta != 0) {
+                    s.push('~');
+                    for (axis, delta) in deltas.iter().enumerate() {
+                        if axis != 0 {
+                            s.push(',');
+                        }
+                        write!(&mut s, "{delta}")?;
+                    }
                 }
             }
 
@@ -3342,5 +3566,71 @@ mod tests {
         assert!(buffer.glyph_set.contains(u16::MAX as u32));
         assert!(buffer.glyph_set.contains(4096 * 512 + 1));
         assert!(!buffer.glyph_set.contains(512 + 2));
+    }
+
+    #[test]
+    fn variation_deltas_follow_reversed_items() {
+        let mut buffer = Buffer::new();
+        buffer.push_codepoints(&[1, 2, 3]);
+        assert!(buffer.set_variation_deltas_num_coords(2));
+        buffer.set_glyph_variation_delta(0, 0, 10);
+        buffer.set_glyph_variation_delta(0, 1, 11);
+        buffer.set_glyph_variation_delta(2, 1, 23);
+
+        buffer.reverse();
+
+        assert_eq!(buffer.glyph_variation_delta(2, 0), 10);
+        assert_eq!(buffer.glyph_variation_delta(2, 1), 11);
+        assert_eq!(buffer.glyph_variation_delta(0, 1), 23);
+        assert_eq!(buffer.glyph_variation_delta(1, 0), 0);
+        // A glyph or axis the buffer does not have takes no delta.
+        buffer.set_glyph_variation_delta(3, 0, 99);
+        buffer.set_glyph_variation_delta(0, 2, 99);
+        assert_eq!(buffer.glyph_variation_delta(3, 0), 0);
+        assert_eq!(buffer.glyph_variation_delta(0, 2), 0);
+    }
+
+    #[test]
+    fn clearing_zeroes_variation_deltas_but_reset_drops_them() {
+        let mut buffer = Buffer::new();
+        buffer.push_codepoints(&[1, 2]);
+        assert!(buffer.set_variation_deltas_num_coords(1));
+        buffer.set_glyph_variation_delta(1, 0, 7);
+
+        buffer.clear();
+        assert_eq!(buffer.variation_deltas_num_coords(), 1);
+        buffer.push_codepoints(&[1, 2]);
+        assert_eq!(buffer.glyph_variation_delta(1, 0), 0);
+
+        buffer.reset();
+        assert_eq!(buffer.variation_deltas_num_coords(), 0);
+    }
+
+    #[test]
+    fn variation_deltas_grow_with_the_items() {
+        let mut buffer = Buffer::new();
+        buffer.push_codepoints(&[1]);
+        assert!(buffer.set_variation_deltas_num_coords(1));
+        buffer.set_glyph_variation_delta(0, 0, 5);
+
+        assert!(buffer.set_length(3));
+        assert_eq!(buffer.glyph_variation_delta(0, 0), 5);
+        assert_eq!(buffer.glyph_variation_delta(2, 0), 0);
+    }
+
+    #[test]
+    fn changing_the_delta_axis_count_keeps_known_deltas() {
+        let mut buffer = Buffer::new();
+        buffer.push_codepoints(&[1, 2]);
+        assert!(buffer.set_variation_deltas_num_coords(1));
+        buffer.set_glyph_variation_delta(1, 0, 7);
+
+        assert!(buffer.set_variation_deltas_num_coords(2));
+        assert_eq!(buffer.glyph_variation_delta(1, 0), 7);
+        assert_eq!(buffer.glyph_variation_delta(1, 1), 0);
+
+        assert!(buffer.set_variation_deltas_num_coords(0));
+        assert_eq!(buffer.variation_deltas_num_coords(), 0);
+        assert_eq!(buffer.glyph_variation_delta(1, 0), 0);
     }
 }

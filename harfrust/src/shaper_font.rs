@@ -114,6 +114,15 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         self.font.normalized_coords()
     }
 
+    /// Returns the number of variation axes in the font, or zero if it has
+    /// no `fvar` axes.
+    pub fn variation_axis_count(&self) -> usize {
+        self.font
+            .tables()
+            .fvar()
+            .map_or(0, |fvar| usize::from(fvar.axis_count()))
+    }
+
     /// Sets the same scale on both axes.
     pub fn set_scale(&mut self, scale: i32) {
         self.set_scale_separate(scale, scale);

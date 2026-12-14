@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use harfrust::{
-    font::Font, shape, Buffer, BufferFlags, ContentType, Direction, GlyphInfo, ShapeError,
-    ShapeOptions, ShaperFont,
+    font::Font, shape, Buffer, BufferFlags, ContentType, Direction, GlyphInfo, SerializeFlags,
+    ShapeError, ShapeOptions, ShaperFont,
 };
 
 fn test_instance() -> Font {
@@ -554,4 +554,39 @@ fn vowel_constraints_return_on_a_failed_buffer() {
     // The result does not matter here, only that shaping comes back.
     let _ = shape_with_instance(&instance, &mut buffer, ShapeOptions::new());
     assert!(!buffer.allocation_successful());
+}
+
+#[test]
+fn shaping_a_variable_font_sets_up_per_glyph_deltas() {
+    let data = fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("benches/fonts/SourceSerifVariable-Roman.ttf"),
+    )
+    .expect("failed to read test font");
+    let font = Font::new(data, 0).expect("failed to parse test font");
+    let instance = font.instance_builder().build();
+    let mut buffer = unicode_buffer("ab");
+    shape_with_instance(&instance, &mut buffer, ShapeOptions::new()).unwrap();
+
+    // `fvar` gives the count that shaping configures.
+    assert_eq!(buffer.variation_deltas_num_coords(), 1);
+    buffer.set_glyph_variation_delta(0, 0, 1234);
+    let text = buffer.serialize(
+        Some(&ShaperFont::new(&instance)),
+        SerializeFlags::NO_GLYPH_NAMES,
+    );
+    assert!(text.contains("~1234"), "{text}");
+
+    // A font without axes leaves the buffer without deltas.
+    let data = fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/fonts/Roboto-Regular.ttf"),
+    )
+    .expect("failed to read test font");
+    let font = Font::new(data, 0).expect("failed to parse test font");
+    let instance = font.instance_builder().build();
+    let mut buffer = unicode_buffer("ab");
+    shape_with_instance(&instance, &mut buffer, ShapeOptions::new()).unwrap();
+    assert_eq!(buffer.variation_deltas_num_coords(), 0);
+    buffer.set_glyph_variation_delta(0, 0, 1);
+    assert_eq!(buffer.glyph_variation_delta(0, 0), 0);
 }
