@@ -35,8 +35,8 @@ use wasmi::{
 
 use crate::wasm::allocator::{free_field, host_alloc, store_alloc, Heap};
 use crate::{
-    Buffer, Direction, Feature, GlyphInfo, GlyphPosition, Scale, Script, ShapeError, ShapeOptions,
-    Shaper, ShaperFont, Tag,
+    Buffer, ContentType, Direction, Feature, GlyphInfo, GlyphPosition, Scale, Script, ShapeError,
+    ShapeOptions, Shaper, ShaperFont, Tag,
 };
 
 const WASM_TAG: Tag = Tag::new(b"Wasm");
@@ -49,6 +49,13 @@ const DIRECTION_LTR: u32 = 4;
 const DIRECTION_RTL: u32 = 5;
 const DIRECTION_TTB: u32 = 6;
 const DIRECTION_BTT: u32 = 7;
+
+// What a buffer holds, as HarfBuzz numbers `hb_buffer_content_type_t`. The
+// guest is given one way to set it, which is what lets a module shape a
+// buffer again after it has put the text back in it.
+const CONTENT_TYPE_INVALID: u32 = 0;
+const CONTENT_TYPE_UNICODE: u32 = 1;
+const CONTENT_TYPE_GLYPHS: u32 = 2;
 
 const GLYPH_INFO_SIZE: u32 = 20;
 const GLYPH_POSITION_SIZE: u32 = 20;
@@ -416,7 +423,7 @@ impl Instance {
         result?;
         // What the module produced is a glyph buffer, whatever the caller
         // gave it.
-        buffer.content_type = Some(crate::ContentType::Glyphs);
+        buffer.content_type = Some(ContentType::Glyphs);
         for info in buffer.info.iter_mut().take(buffer.len) {
             info.mask &= !crate::GlyphFlags::DEFINED_BITS;
         }
@@ -605,6 +612,7 @@ const KNOWN_IMPORTS: &[KnownImport] = &[
     ("env", "buffer_set_contents"),
     ("env", "buffer_get_direction"),
     ("env", "buffer_get_script"),
+    ("env", "buffer_set_content_type"),
     ("env", "buffer_reverse"),
     ("env", "buffer_reverse_clusters"),
     ("env", "buffer_set_glyph_variation_delta"),
@@ -653,6 +661,11 @@ fn define_links(linker: &mut Linker<Host>, module: &Module) -> Result<(), wasmi:
     linker.func_wrap("env", "buffer_set_contents", api_buffer_set_contents)?;
     linker.func_wrap("env", "buffer_get_direction", api_buffer_get_direction)?;
     linker.func_wrap("env", "buffer_get_script", api_buffer_get_script)?;
+    linker.func_wrap(
+        "env",
+        "buffer_set_content_type",
+        api_buffer_set_content_type,
+    )?;
     linker.func_wrap("env", "buffer_reverse", api_buffer_reverse)?;
     linker.func_wrap(
         "env",
@@ -1212,6 +1225,38 @@ fn api_buffer_get_script(mut caller: Caller<'_, Host>, buffer_token: i32) -> i32
         return 0;
     };
     u32::from_be_bytes(script.tag().to_be_bytes()) as i32
+}
+
+/// Sets what the buffer holds, as HarfBuzz's
+/// `hb_buffer_content_type_t` numbers it: 0 for none, 1 for characters and 2
+/// for glyphs.
+///
+/// A module that puts text back into a buffer with `buffer_set_contents`
+/// after shaping it — to try other features, say — has to say so here as
+/// well: `shape_with` shapes characters, and a buffer that still says it
+/// holds glyphs is refused.
+///
+/// This is not a HarfBuzz export: HarfBuzz has no such function, so a module
+/// that imports it does not link there.
+fn api_buffer_set_content_type(
+    mut caller: Caller<'_, Host>,
+    buffer_token: i32,
+    content_type: i32,
+) -> i32 {
+    if buffer_token as u32 != BUFFER_TOKEN || !charge(&mut caller, 0) {
+        return 0;
+    }
+    let content_type = match content_type as u32 {
+        CONTENT_TYPE_INVALID => None,
+        CONTENT_TYPE_UNICODE => Some(ContentType::Unicode),
+        CONTENT_TYPE_GLYPHS => Some(ContentType::Glyphs),
+        _ => return 0,
+    };
+    let Some(buffer) = caller.data_mut().buffer.as_mut() else {
+        return 0;
+    };
+    buffer.set_content_type(content_type);
+    1
 }
 
 fn api_buffer_reverse(mut caller: Caller<'_, Host>, buffer_token: i32) {

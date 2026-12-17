@@ -1325,3 +1325,76 @@ fn wasm_shaper_sets_glyph_variation_deltas() {
     assert_eq!(buffer.glyph_variation_delta(0, 0), 1234);
     assert_eq!(buffer.glyph_variation_delta(1, 0), 0);
 }
+
+/// Shapes a buffer, puts the text back and labels it as text, and shapes it
+/// again with the features the caller gave. Every step reports success only
+/// if it went the way its comments say.
+const CONTENT_TYPE_GUEST: &str = r#"
+(module
+  (import "env" "buffer_copy_contents" (func $copy (param i32 i32) (result i32)))
+  (import "env" "buffer_set_contents" (func $set (param i32 i32) (result i32)))
+  (import "env" "buffer_set_content_type" (func $set_type (param i32 i32) (result i32)))
+  (import "env" "shape_with" (func $shape_with (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "ot")
+  (func (export "shape") (param $plan i32) (param $font i32) (param $buf i32)
+                              (param $features i32) (param $count i32) (result i32)
+    ;; A contents struct at 0, for the copy to go in and the text to come back
+    ;; out of.
+    (i32.store (i32.const 0) (i32.const 0))
+    (i32.store (i32.const 4) (i32.const 0))
+    (i32.store (i32.const 8) (i32.const 0))
+    (if (i32.eqz (call $copy (local.get $buf) (i32.const 0)))
+      (then (return (i32.const 0))))
+    ;; Shaping once turns the text into glyphs...
+    (if (i32.eqz (call $shape_with (local.get $font) (local.get $buf)
+                                   (i32.const 0) (i32.const 0) (i32.const 64)))
+      (then (return (i32.const 0))))
+    ;; ...and a buffer that holds glyphs is not shaped again.
+    (if (call $shape_with (local.get $font) (local.get $buf)
+                          (i32.const 0) (i32.const 0) (i32.const 64))
+      (then (return (i32.const 0))))
+    ;; The text goes back in, but the buffer still says it holds glyphs.
+    (if (i32.eqz (call $set (local.get $buf) (i32.const 0)))
+      (then (return (i32.const 0))))
+    (if (call $shape_with (local.get $font) (local.get $buf)
+                          (i32.const 0) (i32.const 0) (i32.const 64))
+      (then (return (i32.const 0))))
+    ;; A content type Harfbuzz does not have is refused.
+    (if (call $set_type (local.get $buf) (i32.const 3))
+      (then (return (i32.const 0))))
+    ;; Labelled as text, the buffer shapes again: with the features the
+    ;; caller gave, which this call passes on as they are.
+    (if (i32.eqz (call $set_type (local.get $buf) (i32.const 1)))
+      (then (return (i32.const 0))))
+    (if (i32.eqz (call $shape_with (local.get $font) (local.get $buf)
+                                   (local.get $features) (local.get $count)
+                                   (i32.const 64)))
+      (then (return (i32.const 0))))
+    (i32.const 1)))
+"#;
+
+fn total_advance(buffer: &Buffer) -> i32 {
+    buffer
+        .glyph_positions()
+        .iter()
+        .map(|position| position.x_advance)
+        .sum()
+}
+
+#[test]
+fn wasm_shaper_sets_the_content_type() {
+    let wasm = wat::parse_str(CONTENT_TYPE_GUEST).unwrap();
+    let data = add_table(ROBOTO, *b"Wasm", &wasm);
+    let no_kern = Feature::new(Tag::new(b"kern"), 0, ..);
+    // The module shapes afresh, labelled as text, with the features the call
+    // was given: the output is what OpenType gives for the same features.
+    let buffer = shape_text_with(data, "AV", &[no_kern], &[Shaper::Wasm]).unwrap();
+    let expected = shape_text_with(ROBOTO.to_vec(), "AV", &[no_kern], &[Shaper::Ot]).unwrap();
+    assert_eq!(glyph_ids(&buffer), glyph_ids(&expected));
+    assert_eq!(total_advance(&buffer), total_advance(&expected));
+    // With kerning left on, the same text comes out narrower, so the
+    // features the guest handed to `shape_with` were the ones used.
+    let kerned = shape_text_with(ROBOTO.to_vec(), "AV", &[], &[Shaper::Ot]).unwrap();
+    assert_ne!(total_advance(&buffer), total_advance(&kerned));
+}

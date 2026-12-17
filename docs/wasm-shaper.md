@@ -103,8 +103,8 @@ and imports the standard HarfBuzz host functions from the `env` module:
 - common: `script_get_horizontal_direction`
 - buffer: `buffer_copy_contents`, `buffer_set_contents`,
   `buffer_contents_realloc`, `buffer_contents_free`, `buffer_get_direction`,
-  `buffer_get_script`, `buffer_reverse`, `buffer_reverse_clusters`,
-  `buffer_set_glyph_variation_delta`
+  `buffer_get_script`, `buffer_set_content_type`, `buffer_reverse`,
+  `buffer_reverse_clusters`, `buffer_set_glyph_variation_delta`
 - face: `face_create`, `face_copy_table`, `face_get_upem`, `face_destroy`
 - font: `font_create`, `font_destroy`, `font_get_face`, `font_get_scale`,
   `font_get_glyph`, `font_get_glyph_h_advance`, `font_get_glyph_v_advance`,
@@ -180,6 +180,13 @@ much fuel as wasm-micro-runtime counts instructions for the same module.
   and a font from it instead.
 - `shape_with` supports the `ot` shaper. HarfBuzz can also delegate to other
   compiled-in shapers (for example Graphite); HarfRust has no such shaper.
+- `buffer_set_content_type` is a HarfRust extension: HarfBuzz has no such
+  export, so a module that imports it does not link there. It sets the
+  buffer's content type as `hb_buffer_content_type_t` numbers it (0 for
+  none, 1 for characters, 2 for glyphs). Shaping leaves a buffer holding
+  glyphs and both hosts then refuse `shape_with` on it; a module that puts
+  the text back with `buffer_set_contents` says so here too and shapes it
+  again.
 - A `Wasm` table is discovered for SFNT fonts backed by a blob. Fonts built
   from a read-fonts `TableFunction` cannot expose arbitrary tables yet, so they
   fall back to OpenType shaping.
@@ -218,7 +225,9 @@ much fuel as wasm-micro-runtime counts instructions for the same module.
 font and checks:
 
 - codepoint-to-glyph mapping and default advances,
-- `shape_with("ot")` followed by buffer post-processing,
+- `shape_with("ot")` followed by buffer post-processing, and shaping a buffer
+  again after putting the text back and labelling it as text, with the
+  features the guest passed on from the call,
 - the shaper list: OpenType by default even for a font with a module, falling
   through to the next shaper when a font has no module, and
   `ShapeError::ShaperUnavailable` when no listed shaper can shape the font,
